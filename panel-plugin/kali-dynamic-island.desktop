@@ -1,0 +1,8 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Name=Kali Dynamic Island
+Comment=Liquid Glass Dynamic Island for music controls and notifications
+Icon=audio-x-generic
+X-XFCE-Module=kali-dynamic-island-panel
+X-XFCE-Internal=false
+X-XFCE-API=2.0

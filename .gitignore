@@ -1,0 +1,25 @@
+# Rust build artifacts & backups
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Profiling & debugging outputs
+perf.data
+perf.data.old
+flamegraph.svg
+callgrind.out.*
+heaptrack.*
+
+# Local environment files
+.env
+.env.local
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/

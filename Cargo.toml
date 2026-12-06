@@ -1,0 +1,43 @@
+[package]
+name = "kali-dynamic-island"
+version = "0.1.0"
+edition = "2021"
+description = "Linux desktop Dynamic Island overlay with Liquid Glass visuals, MPRIS2 media control, and Freedesktop notifications"
+license = "MIT"
+readme = "README.md"
+keywords = ["linux", "gtk3", "dynamic-island", "mpris", "notifications"]
+categories = ["gui", "os::linux-apis"]
+
+[dependencies]
+gtk = "0.18"
+gdk = "0.18"
+cairo-rs = "0.18"
+pango = "0.18"
+pangocairo = "0.18"
+gdk-pixbuf = "0.18"
+glib = "0.18"
+gio = "0.18"
+
+tokio = { version = "1", features = ["rt", "sync", "time", "fs", "macros", "signal", "net", "process"] }
+zbus = { version = "4", default-features = false, features = ["tokio"] }
+futures-util = "0.3"
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+url = "2"
+
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+dirs = "5"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

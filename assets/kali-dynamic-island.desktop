@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kali Dynamic Island
+Comment=Liquid Glass Dynamic Island overlay for MPRIS2 media control and desktop notifications
+Exec=kali-dynamic-island
+Icon=audio-x-generic
+Terminal=false
+Categories=Utility;AudioVideo;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
