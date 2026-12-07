@@ -1,5 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gdk::prelude::*;
 use gtk::prelude::*;
@@ -8,13 +10,46 @@ use tracing::{debug, info, warn};
 use crate::config::{AppConfig, PlacementMode};
 use crate::ui::layout::{IslandLayoutMetrics, Rect};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayBackend {
+    X11,
+    Wayland,
+    Other,
+}
+
+pub fn classify_display_type_name(type_name: &str) -> DisplayBackend {
+    if type_name.contains("X11") {
+        DisplayBackend::X11
+    } else if type_name.contains("Wayland") {
+        DisplayBackend::Wayland
+    } else {
+        DisplayBackend::Other
+    }
+}
+
+pub fn detect_display_backend() -> DisplayBackend {
+    gdk::Display::default()
+        .map(|d| classify_display_type_name(glib::object::ObjectExt::type_(&d).name()))
+        .unwrap_or(DisplayBackend::Other)
+}
+
+pub fn is_xwayland_session(backend: DisplayBackend, wayland_display: Option<&OsStr>) -> bool {
+    backend == DisplayBackend::X11 && wayland_display.is_some_and(|v| !v.is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlayWindow {
     pub window: gtk::Window,
     pub drawing_area: gtk::DrawingArea,
+    backend: DisplayBackend,
+    xwayland: bool,
     composited: Rc<RefCell<bool>>,
     last_input_shapes: Rc<RefCell<Vec<Rect>>>,
     last_shape_shapes: Rc<RefCell<Vec<Rect>>>,
+    last_win_pos: Rc<RefCell<Option<(i32, i32)>>>,
+    visible: Rc<Cell<bool>>,
+    menu_open: Rc<Cell<bool>>,
+    last_raise_at: Rc<RefCell<Option<Instant>>>,
     anchor: Rc<RefCell<(i32, i32)>>,
     scale: Rc<RefCell<f64>>,
 }
@@ -32,8 +67,17 @@ impl OverlayWindow {
         let init_scale = config.scale.clamp(0.70, 1.60);
         let (win_w, win_h) = scaled_window_size(init_scale);
 
-        let window = gtk::Window::new(gtk::WindowType::Popup);
+        let backend = detect_display_backend();
+        let xwayland = is_xwayland_session(backend, std::env::var_os("WAYLAND_DISPLAY").as_deref());
+        info!(?backend, xwayland, "initialized overlay window backend");
+
+        let window_type = match backend {
+            DisplayBackend::Wayland => gtk::WindowType::Toplevel,
+            DisplayBackend::X11 | DisplayBackend::Other => gtk::WindowType::Popup,
+        };
+        let window = gtk::Window::new(window_type);
         window.set_title("Kali Dynamic Island");
+        window.set_type_hint(gdk::WindowTypeHint::Notification);
         window.set_decorated(false);
         window.set_accept_focus(false);
         window.set_focus_on_map(false);
@@ -44,6 +88,7 @@ impl OverlayWindow {
         window.set_app_paintable(true);
         window.set_resizable(false);
         window.set_default_size(win_w, win_h);
+        window.add_events(gdk::EventMask::VISIBILITY_NOTIFY_MASK);
 
         let drawing_area = gtk::DrawingArea::new();
         drawing_area.set_size_request(win_w, win_h);
@@ -71,16 +116,74 @@ impl OverlayWindow {
         let overlay = Self {
             window,
             drawing_area,
+            backend,
+            xwayland,
             composited,
             last_input_shapes: Rc::new(RefCell::new(Vec::new())),
             last_shape_shapes: Rc::new(RefCell::new(Vec::new())),
+            last_win_pos: Rc::new(RefCell::new(None)),
+            visible: Rc::new(Cell::new(true)),
+            menu_open: Rc::new(Cell::new(false)),
+            last_raise_at: Rc::new(RefCell::new(None)),
             anchor: Rc::new(RefCell::new((0, 0))),
             scale: Rc::new(RefCell::new(init_scale)),
         };
 
         overlay.position_on_monitor(config);
         overlay.connect_display_signals(config.clone());
+        overlay.connect_stacking_signals();
         overlay
+    }
+
+    pub fn set_menu_open(&self, open: bool) {
+        self.menu_open.set(open);
+    }
+
+    fn can_raise(&self) -> bool {
+        self.visible.get() && !self.menu_open.get()
+    }
+
+    pub fn raise_to_top(&self) {
+        if !self.can_raise() {
+            return;
+        }
+        self.window.set_keep_above(true);
+        self.window.stick();
+        if self.backend == DisplayBackend::X11 {
+            if let Some(gdk_win) = self.window.window() {
+                gdk_win.raise();
+            }
+        }
+        *self.last_raise_at.borrow_mut() = Some(Instant::now());
+    }
+
+    pub fn raise_to_top_throttled(&self, min_interval: Duration) {
+        if !self.can_raise() {
+            return;
+        }
+        if let Some(prev) = *self.last_raise_at.borrow() {
+            if Instant::now().saturating_duration_since(prev) < min_interval {
+                return;
+            }
+        }
+        self.raise_to_top();
+    }
+
+    pub fn is_wayland(&self) -> bool {
+        self.backend == DisplayBackend::Wayland
+    }
+
+    pub fn is_xwayland(&self) -> bool {
+        self.xwayland
+    }
+
+    pub fn begin_native_move_drag(&self, button: i32, root_x: f64, root_y: f64, timestamp: u32) {
+        self.window.begin_move_drag(
+            button,
+            root_x.round() as i32,
+            root_y.round() as i32,
+            timestamp,
+        );
     }
 
     pub fn scale(&self) -> f64 {
@@ -98,6 +201,7 @@ impl OverlayWindow {
         self.window.resize(win_w, win_h);
         self.last_input_shapes.borrow_mut().clear();
         self.last_shape_shapes.borrow_mut().clear();
+        *self.last_win_pos.borrow_mut() = None;
         let (ax, ay) = self.current_anchor();
         self.move_to_anchor(ax, ay, pill_w);
     }
@@ -108,6 +212,7 @@ impl OverlayWindow {
 
     pub fn show_all(&self) {
         self.window.show_all();
+        self.raise_to_top();
     }
 
     pub fn current_anchor(&self) -> (i32, i32) {
@@ -164,7 +269,14 @@ impl OverlayWindow {
         let win_x = cx - win_w / 2;
         let win_y = cy - top_inset;
         *self.anchor.borrow_mut() = (cx, cy);
-        self.window.move_(win_x, win_y);
+        if self.backend != DisplayBackend::Wayland {
+            let mut last_pos = self.last_win_pos.borrow_mut();
+            if *last_pos != Some((win_x, win_y)) {
+                *last_pos = Some((win_x, win_y));
+                drop(last_pos);
+                self.window.move_(win_x, win_y);
+            }
+        }
     }
 
     /// Positions the overlay window from custom coordinates or centered on the target monitor.
@@ -201,6 +313,7 @@ impl OverlayWindow {
     /// Updates X11 input shape (and window shape fallback when uncomposited) across all
     /// detached surfaces (main pill, satellite orbs, and floating card) whenever any rect shifts >= 0.5 px.
     pub fn sync_pill_regions(&self, shapes: &[(Rect, f64)], visible: bool) {
+        self.visible.set(visible);
         if !visible || shapes.is_empty() {
             let empty = cairo::Region::create();
             if !self.last_input_shapes.borrow().is_empty() {
@@ -256,12 +369,34 @@ impl OverlayWindow {
                 self.window.shape_combine_region(None);
                 self.last_shape_shapes.borrow_mut().clear();
             }
-            update_kde_blur_hint(&self.window, scaled_shapes[0].0);
+            if self.backend == DisplayBackend::X11 {
+                update_kde_blur_hint(&self.window, scaled_shapes[0].0);
+            }
         } else {
             self.window.shape_combine_region(Some(&region));
             let mut prev_shape = self.last_shape_shapes.borrow_mut();
             prev_shape.clear();
             prev_shape.extend(scaled_shapes.iter().map(|(r, _)| *r));
+        }
+    }
+
+    fn connect_stacking_signals(&self) {
+        let win_map = self.clone();
+        self.window.connect_map_event(move |_, _| {
+            win_map.raise_to_top();
+            glib::Propagation::Proceed
+        });
+
+        if self.backend == DisplayBackend::X11 {
+            let win_vis = self.clone();
+            self.window.connect_event(move |_, ev| {
+                if let Some(vis) = ev.downcast_ref::<gdk::EventVisibility>() {
+                    if vis.state() != gdk::VisibilityState::Unobscured {
+                        win_vis.raise_to_top_throttled(Duration::from_millis(250));
+                    }
+                }
+                glib::Propagation::Proceed
+            });
         }
     }
 
@@ -271,12 +406,14 @@ impl OverlayWindow {
             let cfg_add = config.clone();
             display.connect_monitor_added(move |_, _| {
                 win_add.position_on_monitor(&cfg_add);
+                win_add.raise_to_top();
             });
 
             let win_rem = self.clone();
             let cfg_rem = config.clone();
             display.connect_monitor_removed(move |_, _| {
                 win_rem.position_on_monitor(&cfg_rem);
+                win_rem.raise_to_top();
             });
         }
 
@@ -285,6 +422,7 @@ impl OverlayWindow {
             let cfg_mon = config;
             screen.connect_monitors_changed(move |_| {
                 win_mon.position_on_monitor(&cfg_mon);
+                win_mon.raise_to_top();
             });
 
             let win_comp = self.clone();
@@ -400,4 +538,43 @@ fn update_kde_blur_hint(window: &gtk::Window, pill_rect: Rect) {
         gdk::PropMode::Replace,
         gdk::ChangeData::ULongs(&data),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_display_type_name, is_xwayland_session, DisplayBackend};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn classifies_gdk_display_type_names() {
+        assert_eq!(
+            classify_display_type_name("GdkX11Display"),
+            DisplayBackend::X11
+        );
+        assert_eq!(
+            classify_display_type_name("GdkWaylandDisplay"),
+            DisplayBackend::Wayland
+        );
+        assert_eq!(
+            classify_display_type_name("GdkBroadwayDisplay"),
+            DisplayBackend::Other
+        );
+    }
+
+    #[test]
+    fn detects_xwayland_only_when_x11_and_wayland_display_present() {
+        assert!(is_xwayland_session(
+            DisplayBackend::X11,
+            Some(OsStr::new("wayland-0"))
+        ));
+        assert!(!is_xwayland_session(DisplayBackend::X11, None));
+        assert!(!is_xwayland_session(
+            DisplayBackend::X11,
+            Some(OsStr::new(""))
+        ));
+        assert!(!is_xwayland_session(
+            DisplayBackend::Wayland,
+            Some(OsStr::new("wayland-0"))
+        ));
+    }
 }

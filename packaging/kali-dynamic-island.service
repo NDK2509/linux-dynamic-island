@@ -1,11 +1,11 @@
 [Unit]
-Description=Kali Dynamic Island X11 Overlay
+Description=Kali Dynamic Island Overlay
 PartOf=graphical-session.target
 After=graphical-session.target dbus.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/kali-dynamic-island
+ExecStart=%h/.local/bin/kali-dynamic-island --foreground
 Restart=on-failure
 RestartSec=2
 

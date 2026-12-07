@@ -24,6 +24,8 @@ use crate::ui::layout::{
 };
 use crate::ui::window::OverlayWindow;
 
+const XWAYLAND_DRAG_MOVE_INTERVAL: Duration = Duration::from_millis(20);
+
 struct DragSession {
     start_root_x: f64,
     start_root_y: f64,
@@ -31,6 +33,8 @@ struct DragSession {
     start_anchor_y: i32,
     moved: bool,
     alt_initiated: bool,
+    last_move_at: Option<Instant>,
+    last_modifiers: gdk::ModifierType,
 }
 
 struct ResizeSession {
@@ -55,6 +59,7 @@ struct UiInner {
     last_event_at: Option<Instant>,
     last_seek_redraw: Option<(i64, i32)>,
     drag: Option<DragSession>,
+    drag_settle_source: Option<glib::SourceId>,
     resize: Option<ResizeSession>,
     context_menu: Option<gtk::Menu>,
     shutting_down: bool,
@@ -93,6 +98,7 @@ impl UiController {
                 last_event_at: None,
                 last_seek_redraw: None,
                 drag: None,
+                drag_settle_source: None,
                 resize: None,
                 context_menu: None,
                 shutting_down: false,
@@ -189,6 +195,10 @@ impl UiController {
 
         self.update_cursor();
         self.sync_regions();
+        self.inner
+            .borrow()
+            .overlay
+            .raise_to_top_throttled(Duration::from_millis(250));
         self.sync_timers_and_redraw();
     }
 
@@ -200,6 +210,10 @@ impl UiController {
             inner.state.pointer_y = py / scale;
             inner.state.set_hovered(true, Instant::now());
         }
+        self.inner
+            .borrow()
+            .overlay
+            .raise_to_top_throttled(Duration::from_millis(250));
         self.update_cursor();
         self.reschedule_notification_timer();
         self.queue_draw();
@@ -225,8 +239,19 @@ impl UiController {
         root_y: f64,
         modifiers: gdk::ModifierType,
     ) {
+        let lost_button1 = {
+            let inner = self.inner.borrow();
+            (inner.drag.is_some() || inner.resize.is_some())
+                && !modifiers.contains(gdk::ModifierType::BUTTON1_MASK)
+        };
+        if lost_button1 {
+            self.on_left_release(px, root_x, root_y);
+            return;
+        }
+
         let mut resize_apply: Option<(f64, f64)> = None;
         let mut drag_move: Option<(i32, i32, f64)> = None;
+        let mut schedule_settle: Option<Duration> = None;
         let should_redraw = {
             let mut inner = self.inner.borrow_mut();
             let scale = inner.overlay.scale();
@@ -250,33 +275,59 @@ impl UiController {
                     resize_apply = Some((new_scale, inner.state.width.value));
                 }
                 false
-            } else if let Some(ref mut drag) = inner.drag {
-                let dx = (root_x - drag.start_root_x).round() as i32;
-                let dy = (root_y - drag.start_root_y).round() as i32;
-                if dx.abs() >= 3 || dy.abs() >= 3 {
-                    drag.moved = true;
-                }
-                let mut target_x = drag.start_anchor_x + dx;
-                let mut target_y = drag.start_anchor_y + dy;
-
-                if !modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
-                    if let Some((geom, workarea)) =
-                        inner.overlay.monitor_rects(inner.config.monitor_index)
-                    {
-                        let mon_cx = geom.x() + geom.width() / 2;
-                        if (target_x - mon_cx).abs() <= 14 {
-                            target_x = mon_cx;
-                        }
-                        let panel_top_y = geom.y() + 2;
-                        let below_panel_y = workarea.y() + 6;
-                        if (target_y - panel_top_y).abs() <= 10 {
-                            target_y = panel_top_y;
-                        } else if (target_y - below_panel_y).abs() <= 10 {
-                            target_y = below_panel_y;
+            } else if inner.drag.is_some() {
+                let snap_enabled = !modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+                let monitor_rects = inner.overlay.monitor_rects(inner.config.monitor_index);
+                let is_xwayland = inner.overlay.is_xwayland();
+                let pill_w = inner.state.width.value;
+                let UiInner {
+                    ref mut drag,
+                    ref mut drag_settle_source,
+                    ..
+                } = *inner;
+                if let Some(ref mut drag) = *drag {
+                    drag.last_modifiers = modifiers;
+                    let (target_x, target_y, past_threshold) = compute_drag_target(
+                        drag.start_anchor_x,
+                        drag.start_anchor_y,
+                        drag.start_root_x,
+                        drag.start_root_y,
+                        root_x,
+                        root_y,
+                        snap_enabled,
+                        monitor_rects,
+                    );
+                    if past_threshold {
+                        drag.moved = true;
+                    }
+                    if !is_xwayland {
+                        drag_move = Some((target_x, target_y, pill_w));
+                    } else {
+                        let now = Instant::now();
+                        let due = match drag.last_move_at {
+                            None => true,
+                            Some(prev) => {
+                                now.saturating_duration_since(prev) >= XWAYLAND_DRAG_MOVE_INTERVAL
+                            }
+                        };
+                        if due {
+                            drag.last_move_at = Some(now);
+                            if let Some(src) = drag_settle_source.take() {
+                                src.remove();
+                            }
+                            drag_move = Some((target_x, target_y, pill_w));
+                        } else if drag_settle_source.is_none() {
+                            let elapsed = drag
+                                .last_move_at
+                                .map(|prev| now.saturating_duration_since(prev))
+                                .unwrap_or_default();
+                            let remaining = XWAYLAND_DRAG_MOVE_INTERVAL
+                                .saturating_sub(elapsed)
+                                .max(Duration::from_millis(4));
+                            schedule_settle = Some(remaining);
                         }
                     }
                 }
-                drag_move = Some((target_x, target_y, inner.state.width.value));
                 false
             } else {
                 let layout = current_layout(&inner.state);
@@ -298,11 +349,69 @@ impl UiController {
             self.queue_draw();
         } else if let Some((ax, ay, pw)) = drag_move {
             self.inner.borrow().overlay.move_to_anchor(ax, ay, pw);
+        } else if let Some(delay) = schedule_settle {
+            self.schedule_xwayland_drag_settle(delay);
         } else if self.inner.borrow().resize.is_none() {
             self.update_cursor();
             if should_redraw {
                 self.queue_draw();
             }
+        }
+    }
+
+    fn schedule_xwayland_drag_settle(&self, delay: Duration) {
+        let ctrl = self.clone();
+        let source_id = glib::timeout_add_local_once(delay, move || {
+            use gdk::prelude::{DeviceExt, SeatExt};
+
+            let live_root = gdk::Display::default()
+                .and_then(|d| d.default_seat())
+                .and_then(|s| s.pointer())
+                .map(|p| {
+                    let (_, rx, ry) = p.position();
+                    (rx as f64, ry as f64)
+                });
+
+            let pending_move = {
+                let mut inner = ctrl.inner.borrow_mut();
+                inner.drag_settle_source = None;
+                let Some((rx, ry)) = live_root else {
+                    return;
+                };
+                let monitor_rects = inner.overlay.monitor_rects(inner.config.monitor_index);
+                let pill_w = inner.state.width.value;
+                let drag = match inner.drag.as_mut() {
+                    Some(d) => d,
+                    None => return,
+                };
+                let snap_enabled = !drag.last_modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+                let (tx, ty, past_threshold) = compute_drag_target(
+                    drag.start_anchor_x,
+                    drag.start_anchor_y,
+                    drag.start_root_x,
+                    drag.start_root_y,
+                    rx,
+                    ry,
+                    snap_enabled,
+                    monitor_rects,
+                );
+                if past_threshold {
+                    drag.moved = true;
+                }
+                drag.last_move_at = Some(Instant::now());
+                (tx, ty, pill_w)
+            };
+
+            ctrl.inner.borrow().overlay.move_to_anchor(
+                pending_move.0,
+                pending_move.1,
+                pending_move.2,
+            );
+        });
+
+        let mut inner = self.inner.borrow_mut();
+        if let Some(old) = inner.drag_settle_source.replace(source_id) {
+            old.remove();
         }
     }
 
@@ -313,6 +422,7 @@ impl UiController {
         root_x: f64,
         root_y: f64,
         modifiers: gdk::ModifierType,
+        event_time: u32,
     ) {
         let alt_held = modifiers.contains(gdk::ModifierType::MOD1_MASK);
         let (lx, ly, hit_action) = {
@@ -332,6 +442,9 @@ impl UiController {
         if hit_action == Some(crate::ui::layout::HitAction::ResizeHandle) {
             {
                 let mut inner = self.inner.borrow_mut();
+                if let Some(src) = inner.drag_settle_source.take() {
+                    src.remove();
+                }
                 inner.drag = None;
                 inner.state.dragging = false;
                 inner.state.resizing = true;
@@ -356,8 +469,28 @@ impl UiController {
         };
 
         if start_drag {
+            let is_wayland = self.inner.borrow().overlay.is_wayland();
+            if is_wayland {
+                let overlay = {
+                    let mut inner = self.inner.borrow_mut();
+                    if inner.state.pinned {
+                        inner.state.set_pinned(false);
+                    }
+                    inner.config.pinned = false;
+                    inner.overlay.clone()
+                };
+                self.update_cursor();
+                self.sync_regions();
+                self.sync_timers_and_redraw();
+                overlay.begin_native_move_drag(1, root_x, root_y, event_time);
+                return;
+            }
+
             {
                 let mut inner = self.inner.borrow_mut();
+                if let Some(src) = inner.drag_settle_source.take() {
+                    src.remove();
+                }
                 if inner.state.pinned {
                     inner.state.set_pinned(false);
                 }
@@ -370,6 +503,8 @@ impl UiController {
                     start_anchor_y: ay,
                     moved: false,
                     alt_initiated: alt_held,
+                    last_move_at: None,
+                    last_modifiers: modifiers,
                 });
             }
             self.update_cursor();
@@ -536,18 +671,23 @@ impl UiController {
             }
             self.update_cursor();
             self.sync_regions();
+            self.inner.borrow().overlay.raise_to_top();
             self.queue_draw();
             return;
         }
 
         let finished_drag = {
             let mut inner = self.inner.borrow_mut();
+            if let Some(src) = inner.drag_settle_source.take() {
+                src.remove();
+            }
             inner.state.dragging = false;
             inner.drag.take()
         };
 
         if let Some(drag) = finished_drag {
             self.update_cursor();
+            self.inner.borrow().overlay.raise_to_top();
             if drag.moved || drag.alt_initiated {
                 let (ax, ay) = self.inner.borrow().overlay.current_anchor();
                 debug!(anchor_x = ax, anchor_y = ay, "drag reposition ended");
@@ -795,9 +935,22 @@ impl UiController {
         }
         menu.append(&quit_item);
 
+        {
+            let ctrl = self.clone();
+            menu.connect_hide(move |_| {
+                ctrl.on_context_menu_closed();
+            });
+        }
         menu.show_all();
+        self.inner.borrow().overlay.set_menu_open(true);
         menu.popup_at_pointer(Some(ev));
         self.inner.borrow_mut().context_menu = Some(menu);
+    }
+
+    fn on_context_menu_closed(&self) {
+        let overlay = self.inner.borrow().overlay.clone();
+        overlay.set_menu_open(false);
+        overlay.raise_to_top();
     }
 
     /// Requests backend shutdown, destroys the GTK overlay window, and exits the GTK main loop.
@@ -821,6 +974,9 @@ impl UiController {
                 src.remove();
             }
             if let Some(src) = inner.notif_timer_source.take() {
+                src.remove();
+            }
+            if let Some(src) = inner.drag_settle_source.take() {
                 src.remove();
             }
             (inner.context_menu.take(), inner.overlay.window.clone())
@@ -1131,6 +1287,44 @@ fn current_layout(state: &IslandState) -> PillLayout {
     })
 }
 
+/// Computes the target `(anchor_x, anchor_y, moved_past_threshold)` for a pointer drag,
+/// applying magnetic center and panel-edge snapping unless disabled (e.g., Shift held).
+#[allow(clippy::too_many_arguments)]
+fn compute_drag_target(
+    start_anchor_x: i32,
+    start_anchor_y: i32,
+    start_root_x: f64,
+    start_root_y: f64,
+    root_x: f64,
+    root_y: f64,
+    snap_enabled: bool,
+    monitor_rects: Option<(gdk::Rectangle, gdk::Rectangle)>,
+) -> (i32, i32, bool) {
+    let dx = (root_x - start_root_x).round() as i32;
+    let dy = (root_y - start_root_y).round() as i32;
+    let moved_past_threshold = dx.abs() >= 3 || dy.abs() >= 3;
+    let mut target_x = start_anchor_x + dx;
+    let mut target_y = start_anchor_y + dy;
+
+    if snap_enabled {
+        if let Some((geom, workarea)) = monitor_rects {
+            let mon_cx = geom.x() + geom.width() / 2;
+            if (target_x - mon_cx).abs() <= 14 {
+                target_x = mon_cx;
+            }
+            let panel_top_y = geom.y() + 2;
+            let below_panel_y = workarea.y() + 6;
+            if (target_y - panel_top_y).abs() <= 10 {
+                target_y = panel_top_y;
+            } else if (target_y - below_panel_y).abs() <= 10 {
+                target_y = below_panel_y;
+            }
+        }
+    }
+
+    (target_x, target_y, moved_past_threshold)
+}
+
 /// Computes the clamped and 0.01-quantized scale factor during a pointer drag
 /// on the resize handle using root-screen pointer deltas.
 pub fn compute_drag_scale(
@@ -1153,7 +1347,52 @@ pub fn compute_drag_scale(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_drag_scale;
+    use super::{compute_drag_scale, compute_drag_target};
+
+    #[test]
+    fn drag_target_snaps_to_center_and_panel_edges_when_enabled() {
+        let geom = gdk::Rectangle::new(0, 0, 1920, 1080);
+        let workarea = gdk::Rectangle::new(0, 32, 1920, 1048);
+
+        // Near horizontal center (960) and panel_top_y (2): snaps when snap_enabled=true
+        let (x, y, moved) = compute_drag_target(
+            950,
+            10,
+            100.0,
+            10.0,
+            104.0,
+            8.0,
+            true,
+            Some((geom, workarea)),
+        );
+        assert_eq!((x, y, moved), (960, 2, true));
+
+        // Near below_panel_y (38): snaps to 38
+        let (x2, y2, moved2) = compute_drag_target(
+            500,
+            30,
+            100.0,
+            10.0,
+            100.0,
+            12.0,
+            true,
+            Some((geom, workarea)),
+        );
+        assert_eq!((x2, y2, moved2), (500, 38, false));
+
+        // Shift disables snapping
+        let (x3, y3, moved3) = compute_drag_target(
+            950,
+            10,
+            100.0,
+            10.0,
+            104.0,
+            8.0,
+            false,
+            Some((geom, workarea)),
+        );
+        assert_eq!((x3, y3, moved3), (954, 8, true));
+    }
 
     #[test]
     fn drag_scale_compact_tracks_right_edge_and_clamps() {

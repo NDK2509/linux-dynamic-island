@@ -53,7 +53,7 @@ pub fn attach_input_handlers(drawing_area: &gtk::DrawingArea, controller: &UiCon
             let (px, py) = ev.position();
             let (rx, ry) = ev.root();
             match ev.button() {
-                1 => ctrl.on_left_press(px, py, rx, ry, ev.state()),
+                1 => ctrl.on_left_press(px, py, rx, ry, ev.state(), ev.time()),
                 3 => ctrl.on_right_press(px, py, ev),
                 _ => {}
             }

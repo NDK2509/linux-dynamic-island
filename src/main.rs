@@ -8,11 +8,13 @@ mod state;
 mod ui;
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, Receiver, SyncSender};
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::art::{rgba_to_premultiplied_argb32, ArtService, DecodedArt};
-use crate::config::{AppConfig, CliArgs};
+use crate::config::{AppConfig, CliArgs, DisplayBackendPref};
 use crate::notifications::NotifyCommand;
 use crate::state::{
     BackendEvent, NotificationPayload, PlaybackStatus, TrackInfo, UiCommand, Urgency,
@@ -45,6 +47,8 @@ enum AppError {
     },
     #[error("failed to start backend thread: {0}")]
     ThreadSpawn(#[from] std::io::Error),
+    #[error("failed to detach background process: {0}")]
+    DaemonSpawn(std::io::Error),
 }
 
 struct MainThreadBridge {
@@ -84,6 +88,27 @@ fn run_app(cli: CliArgs) -> Result<(), AppError> {
     let mut config = AppConfig::load(cli.config.as_deref());
     config.apply_cli_overrides(&cli);
 
+    let is_systemd_service = is_direct_systemd_service(
+        std::env::var_os("SYSTEMD_EXEC_PID").as_deref(),
+        std::process::id(),
+    );
+    if should_daemonize(cli.foreground, cli.panel_dock, is_systemd_service) {
+        let Some(lock) = acquire_instance_lock()? else {
+            info!("another instance of kali-dynamic-island is already running; exiting");
+            return Ok(());
+        };
+        drop(lock);
+        let pid = spawn_detached_self()?;
+        info!(pid, "started kali-dynamic-island in background");
+        return Ok(());
+    }
+
+    // SAFETY: Setting SIGHUP disposition to SIG_IGN is a standard POSIX signal action
+    // so closing any parent shell cannot terminate the background overlay.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+
     let _instance_lock = match acquire_instance_lock()? {
         Some(lock) => lock,
         None => {
@@ -92,6 +117,7 @@ fn run_app(cli: CliArgs) -> Result<(), AppError> {
         }
     };
 
+    configure_gdk_backend(cli.backend);
     gtk::init()?;
 
     let (event_tx, event_rx) = std_mpsc::sync_channel::<BackendEvent>(64);
@@ -425,5 +451,112 @@ fn build_demo_artwork() -> DecodedArt {
         stride: (size * 4) as i32,
         argb32: rgba_to_premultiplied_argb32(&rgba, size, size),
         accent_rgb: (0.86, 0.46, 0.22),
+    }
+}
+
+fn is_direct_systemd_service(systemd_exec_pid: Option<&OsStr>, current_pid: u32) -> bool {
+    systemd_exec_pid
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.parse::<u32>().ok())
+        == Some(current_pid)
+}
+
+fn should_daemonize(foreground: bool, panel_dock: bool, has_systemd_invocation: bool) -> bool {
+    !foreground && !panel_dock && !has_systemd_invocation
+}
+
+fn spawn_detached_self() -> Result<u32, AppError> {
+    let exe = std::env::current_exe().map_err(AppError::DaemonSpawn)?;
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .arg("--foreground")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: `pre_exec` runs between `fork` and `exec` in the child process;
+    // `libc::setsid()` is async-signal-safe and detaches the child from the parent TTY.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().map_err(AppError::DaemonSpawn)?;
+    Ok(child.id())
+}
+
+fn preferred_gdk_backend(
+    pref: DisplayBackendPref,
+    display: Option<&OsStr>,
+) -> Option<&'static str> {
+    match pref {
+        DisplayBackendPref::X11 => Some("x11"),
+        DisplayBackendPref::Wayland => Some("wayland"),
+        DisplayBackendPref::Auto => {
+            if display.is_some_and(|d| !d.is_empty()) {
+                Some("x11,wayland")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn configure_gdk_backend(pref: DisplayBackendPref) {
+    let display = std::env::var_os("DISPLAY");
+    if let Some(backends) = preferred_gdk_backend(pref, display.as_deref()) {
+        std::env::set_var("GDK_BACKEND", backends);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_direct_systemd_service, preferred_gdk_backend, should_daemonize};
+    use crate::config::DisplayBackendPref;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn auto_backend_prefers_x11_then_wayland_when_display_is_available() {
+        assert_eq!(
+            preferred_gdk_backend(DisplayBackendPref::Auto, Some(OsStr::new(":0"))),
+            Some("x11,wayland")
+        );
+        assert_eq!(preferred_gdk_backend(DisplayBackendPref::Auto, None), None);
+        assert_eq!(
+            preferred_gdk_backend(DisplayBackendPref::Auto, Some(OsStr::new(""))),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_backend_flag_overrides_auto_detection() {
+        assert_eq!(
+            preferred_gdk_backend(DisplayBackendPref::X11, None),
+            Some("x11")
+        );
+        assert_eq!(
+            preferred_gdk_backend(DisplayBackendPref::Wayland, Some(OsStr::new(":0"))),
+            Some("wayland")
+        );
+    }
+
+    #[test]
+    fn daemonizes_only_for_standalone_default_launches() {
+        assert!(should_daemonize(false, false, false));
+        assert!(!should_daemonize(true, false, false));
+        assert!(!should_daemonize(false, true, false));
+        assert!(!should_daemonize(false, false, true));
+    }
+
+    #[test]
+    fn detects_direct_systemd_service_only_on_matching_pid() {
+        assert!(is_direct_systemd_service(Some(OsStr::new("12345")), 12345));
+        assert!(!is_direct_systemd_service(Some(OsStr::new("6560")), 56415));
+        assert!(!is_direct_systemd_service(None, 56415));
+        assert!(!is_direct_systemd_service(Some(OsStr::new("")), 56415));
     }
 }

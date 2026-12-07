@@ -21,6 +21,14 @@ pub enum PlacementMode {
     ScreenTop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum DisplayBackendPref {
+    #[default]
+    Auto,
+    X11,
+    Wayland,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "kali-dynamic-island",
@@ -55,6 +63,14 @@ pub struct CliArgs {
     /// Tracing log level filter (e.g., error, warn, info, debug, trace)
     #[arg(long, default_value = "info")]
     pub log_level: String,
+
+    /// Run in the foreground instead of detaching into the background
+    #[arg(short = 'f', long)]
+    pub foreground: bool,
+
+    /// GDK display backend preference: auto (X11/XWayland with Wayland fallback), x11, or wayland
+    #[arg(long, value_enum, default_value_t = DisplayBackendPref::Auto)]
+    pub backend: DisplayBackendPref,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -317,5 +333,11 @@ notify_mode = "monitor"
         assert_eq!(cfg.top_margin, 18);
         assert!(cli.demo);
         assert_eq!(cli.log_level, "debug");
+        assert!(!cli.foreground);
+        assert_eq!(cli.backend, DisplayBackendPref::Auto);
+
+        let fg_cli = CliArgs::parse_from(["kali-dynamic-island", "-f", "--backend", "wayland"]);
+        assert!(fg_cli.foreground);
+        assert_eq!(fg_cli.backend, DisplayBackendPref::Wayland);
     }
 }

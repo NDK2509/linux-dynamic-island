@@ -47,6 +47,8 @@ kali-dynamic-island [OPTIONS]
   --panel-dock                          Start in XFCE panel-dock-ready mode
   --scale <FACTOR>                      UI scale factor (0.70 to 1.60)
   --log-level <LEVEL>                   Tracing filter (default: info)
+  -f, --foreground                      Run in foreground (default detaches to background)
+  --backend <auto|x11|wayland>          Display backend preference (default: auto)
 ```
 
 ## Configuration (`~/.config/kali-dynamic-island/config.toml`)

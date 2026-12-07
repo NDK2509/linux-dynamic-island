@@ -142,7 +142,7 @@ sed 's|^Exec=.*$|Exec=/usr/bin/kali-dynamic-island|' \
 install -m 0644 "$STAGE_ROOT/kali-dynamic-island.desktop" \
   "$PKG_DIR/usr/share/applications/kali-dynamic-island.desktop"
 
-sed 's|^ExecStart=.*$|ExecStart=/usr/bin/kali-dynamic-island|' \
+sed 's|^ExecStart=.*$|ExecStart=/usr/bin/kali-dynamic-island --foreground|' \
   "$REPO_ROOT/packaging/kali-dynamic-island.service" \
   > "$STAGE_ROOT/kali-dynamic-island.service"
 install -m 0644 "$STAGE_ROOT/kali-dynamic-island.service" \
